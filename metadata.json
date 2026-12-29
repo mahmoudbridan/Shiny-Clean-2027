@@ -1,0 +1,6 @@
+{
+  "name": "SHINY CLEAN - منظومة إدارة مغسلة السجاد والمفروشات",
+  "description": "منظومة عربية (RTL) لإدارة مغسلة السجاد والمفروشات والفواتير والباركود والمحفظة والخزينة والتقارير بلغات HTML وCSS وJavaScript مع خادم Node.js وSQLite.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

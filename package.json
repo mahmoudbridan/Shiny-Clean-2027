@@ -1,0 +1,37 @@
+{
+  "name": "react-example",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node --no-warnings server.mjs",
+    "build": "node --check server.mjs && node --check src/core/rules.mjs && node --check src/db/database.mjs && node --check public/js/utils.js && node --check public/js/api.js && node --check public/js/qrcode.js && node --check public/js/print.js && node --check public/js/views-ops.js && node --check public/js/views-finance.js && node --check public/js/views-admin.js && node --check public/js/app.js",
+    "start": "node --no-warnings server.mjs",
+    "preview": "node --no-warnings server.mjs",
+    "clean": "rm -rf dist",
+    "test": "node --no-warnings --test tests/*.test.mjs",
+    "lint": "node --check server.mjs && node --check src/core/rules.mjs && node --check src/db/database.mjs && node --check public/js/app.js"
+  },
+  "dependencies": {
+    "@google/genai": "^2.4.0",
+    "@tailwindcss/vite": "^4.3.3",
+    "@vitejs/plugin-react": "^6.1.1",
+    "lucide-react": "^0.546.0",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1",
+    "vite": "^8.3.0",
+    "express": "^4.21.2",
+    "dotenv": "^17.2.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "autoprefixer": "^10.4.21",
+    "esbuild": "^0.25.0",
+    "tailwindcss": "^4.3.3",
+    "tsx": "^4.21.0",
+    "typescript": "^7.0.2",
+    "@types/express": "^4.17.21"
+  }
+}

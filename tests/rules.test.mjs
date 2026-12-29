@@ -1,0 +1,199 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  buildWhatsAppLink,
+  calcAreaPriceDirhams,
+  calcClosingVariance,
+  calcExpectedDrawerBalance,
+  calcInvoiceTotals,
+  calcItemValues,
+  calcProfitMetrics,
+  calcStorageFeeDirhams,
+  canCompleteInvoice,
+  canStartWashing,
+  checkLiabilityWindow,
+  formatDirhams,
+  normalizeDigits,
+  parseCsv,
+  parseMetersToCm,
+  parseMoneyToDirhams,
+  toCsv,
+} from '../src/core/rules.mjs';
+import { ShinyCleanDB } from '../src/db/database.mjs';
+
+test('normalizes Arabic-Indic digits and decimal commas', () => {
+  assert.equal(normalizeDigits('٢،٥٠'), '2.50');
+  assert.equal(parseMetersToCm('٢،٥'), 250);
+  assert.equal(parseMetersToCm('3,45'), 345);
+  assert.equal(parseMoneyToDirhams('١٥٫٧٥٠'), 15750);
+  assert.equal(parseMoneyToDirhams('1.005'), 1005);
+  assert.equal(formatDirhams(15750), '15.750');
+  assert.equal(formatDirhams(5000, { trimZeros: true }), '5');
+});
+
+test('calculates carpet area and invoice totals in integer dirhams without drift', () => {
+  // 3 items: 2x3m carpet (30.000), 1.5x2.5m carpet (18.750), 1 blanket (10.000)
+  const item1 = calcItemValues({ pricing_mode: 'area', length_cm: 200, width_cm: 300, quantity: 1, unit_price_dirhams: 5000 });
+  const item2 = calcItemValues({ pricing_mode: 'area', length_cm: 150, width_cm: 250, quantity: 1, unit_price_dirhams: 5000 });
+  const item3 = calcItemValues({ pricing_mode: 'piece', quantity: 1, unit_price_dirhams: 10000 });
+  assert.equal(item1.line_total_dirhams, 30000);
+  assert.equal(item2.line_total_dirhams, 18750);
+  assert.equal(item3.line_total_dirhams, 10000);
+  assert.equal(calcAreaPriceDirhams(333, 333, 5000), 55445);
+
+  const totals = calcInvoiceTotals({
+    items: [item1, item2, item3],
+    expressFeeDirhams: 10000,
+    deliveryFeeDirhams: 15000,
+    discountDirhams: 3750,
+    paidDirhams: 20000,
+  });
+  assert.equal(totals.subtotal_dirhams, 58750);
+  assert.equal(totals.total_dirhams, 80000);
+  assert.equal(totals.remaining_dirhams, 60000);
+});
+
+test('storage fee starts after 3 grace days from successful ready notification only', () => {
+  const noNotif = calcStorageFeeDirhams({ readyNotifiedAt: null, nowIso: '2026-12-29T12:00:00Z' });
+  assert.equal(noNotif.fee_dirhams, 0);
+
+  const day3 = calcStorageFeeDirhams({
+    readyNotifiedAt: '2026-12-20T10:00:00Z',
+    nowIso: '2026-12-23T10:00:00Z',
+    graceDays: 3,
+    feePerDayDirhams: 1000,
+  });
+  assert.equal(day3.fee_dirhams, 0);
+
+  const day6 = calcStorageFeeDirhams({
+    readyNotifiedAt: '2026-12-20T10:00:00Z',
+    nowIso: '2026-12-26T10:00:00Z',
+    graceDays: 3,
+    feePerDayDirhams: 1000,
+  });
+  assert.equal(day6.billable_days, 3);
+  assert.equal(day6.fee_dirhams, 3000);
+
+  const warn = checkLiabilityWindow({
+    readyNotifiedAt: '2026-12-10T10:00:00Z',
+    status: 'ready',
+    nowIso: '2026-12-27T10:00:00Z',
+  });
+  assert.equal(warn.approaching, true);
+  assert.equal(warn.past_limit, false);
+});
+
+test('washing allowed without deposit while provisional invoice completion remains guarded', () => {
+  assert.equal(canStartWashing({ paidDirhams: 0, creditAppliedDirhams: 0 }).ok, true);
+  assert.equal(canStartWashing({ paidDirhams: 5000, creditAppliedDirhams: 0 }).ok, true);
+  assert.equal(canStartWashing({ paidDirhams: 0, creditAppliedDirhams: 10000 }).ok, true);
+  assert.equal(canCompleteInvoice({ isProvisional: true, items: [] }).ok, false);
+  assert.equal(canCompleteInvoice({ isProvisional: false, items: [{ pricing_mode: 'area', length_cm: 200, width_cm: 300 }] }).ok, true);
+});
+
+test('treasury closing balance and profit margin math', () => {
+  const expected = calcExpectedDrawerBalance({
+    openingDirhams: 50000,
+    cashReceiptsDirhams: 120000,
+    drawerExpensesDirhams: 15000,
+    withdrawalsDirhams: 100000,
+  });
+  assert.equal(expected, 55000);
+  assert.equal(calcClosingVariance(54000, expected), -1000);
+  const profit = calcProfitMetrics(100000, 25000);
+  assert.equal(profit.net_profit_dirhams, 75000);
+  assert.equal(profit.margin_percent, '75.00%');
+});
+
+test('CSV round-trip and WhatsApp URL builder', () => {
+  const csv = toCsv(['الاسم', 'القيمة'], [['أحمد، علي', '=1+1']]);
+  const parsed = parseCsv(csv);
+  assert.equal(parsed[1][0], 'أحمد، علي');
+  assert.equal(parsed[1][1], "'=1+1");
+  const url = buildWhatsAppLink('0912345678', 'مرحباً', '218');
+  assert.equal(url, 'https://wa.me/218912345678?text=%D9%85%D8%B1%D8%AD%D8%A8%D8%A7%D9%8B');
+});
+
+test('end-to-end DB workflow: invoice, provisional finalize, wallet, closing, backup/restore', () => {
+  const db = new ShinyCleanDB(':memory:');
+  try {
+    const manager = db.createUser({
+      username: 'admin',
+      display_name: 'المدير',
+      role: 'manager',
+      password_hash: 'h',
+      password_salt: 's',
+    });
+
+    const cust = db.createCustomer(
+      { name: 'محمد علي', phone: '0911112233', tier: 'individual', credit_allowed: true, credit_limit_dirhams: 200000 },
+      manager
+    );
+    assert.equal(cust.account_code, 'SC-0001');
+
+    // Wallet top-up (liability, not revenue)
+    const afterTopup = db.walletOperation({ customer_id: cust.id, type: 'topup', amount_dirhams: 50000, payment_method: 'cash', business_date: '2026-12-29' }, manager);
+    assert.equal(afterTopup.wallet_balance_dirhams, 50000);
+
+    // Provisional invoice with deposit from wallet
+    const prov = db.createInvoice(
+      {
+        customer_id: cust.id,
+        is_provisional: true,
+        business_date: '2026-12-29',
+        items: [{ item_type: 'carpet', category: 'عادي', quantity: 1 }],
+        initial_payment_dirhams: 10000,
+        initial_payment_method: 'wallet',
+      },
+      manager
+    );
+    assert.equal(prov.is_provisional, 1);
+    assert.equal(prov.paid_dirhams, 10000);
+
+    // Cannot mark provisional invoice ready before measuring
+    assert.throws(() => db.transitionInvoiceStatus(prov.id, 'ready', '', manager));
+
+    // Can start washing because deposit was paid
+    const washing = db.transitionInvoiceStatus(prov.id, 'washing', 'تم استلام العربون', manager);
+    assert.equal(washing.status, 'washing');
+
+    // Finalize measurements (2x3m => 30.000)
+    const finalized = db.finalizeProvisionalInvoice(
+      prov.id,
+      { items: [{ item_type: 'carpet', category: 'عادي', length_cm: 200, width_cm: 300, quantity: 1 }] },
+      manager
+    );
+    assert.equal(finalized.is_provisional, 0);
+    assert.equal(finalized.total_dirhams, 30000);
+    assert.equal(finalized.remaining_dirhams, 20000);
+
+    // Ready & deliver
+    const ready = db.transitionInvoiceStatus(prov.id, 'ready', '', manager);
+    assert.equal(ready.status, 'ready');
+    assert.ok(ready.ready_notified_at);
+
+    // Close day and verify immutability
+    const summary = db.getDailyTreasurySummary('2026-12-29');
+    assert.equal(summary.cash_receipts_dirhams, 50000);
+    const closed = db.closeDay(
+      { business_date: '2026-12-29', actual_counted_dirhams: 50000, transferred_to_main_dirhams: 40000, retained_float_dirhams: 10000 },
+      manager
+    );
+    assert.equal(closed.is_closed, true);
+    assert.throws(() => db.createExpense({ amount_dirhams: 5000, source: 'daily', expense_date: '2026-12-29', category_name: 'أخرى' }, manager));
+
+    // Backup and restore into fresh DB
+    const backup = db.exportBackupJson();
+    const db2 = new ShinyCleanDB(':memory:');
+    try {
+      db2.restoreBackupJson(backup, manager);
+      const restored = db2.getInvoiceDetails(prov.id);
+      assert.equal(restored.total_dirhams, 30000);
+      assert.equal(restored.remaining_dirhams, 20000);
+    } finally {
+      db2.close();
+    }
+  } finally {
+    db.close();
+  }
+});
