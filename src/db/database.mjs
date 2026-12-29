@@ -28,6 +28,13 @@ import {
 
 const SCHEMA_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'schema.sql');
 
+function normalizeInvoiceRef(input) {
+  return String(input ?? '')
+    .replace(/[\u0660-\u0669]/g, (ch) => String(ch.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (ch) => String(ch.charCodeAt(0) - 0x06F0))
+    .trim();
+}
+
 export const DEFAULT_SETTINGS = {
   business_name: 'SHINY CLEAN',
   phones: '091-000-0000 / 092-000-0000',
@@ -936,9 +943,16 @@ export class ShinyCleanDB {
         paidDirhams: 0,
       });
 
-      const seq = this.nextCounter('invoice_seq');
-      const invoiceNumber = String(seq).padStart(6, '0');
-      const barcode = `SC${invoiceNumber}`;
+      let seq = this.nextCounter('invoice_seq');
+      let invoiceNumber = String(seq).padStart(6, '0');
+      let barcode = `SC${invoiceNumber}`;
+      while (
+        this.db.prepare('SELECT 1 FROM invoices WHERE invoice_number = ? OR barcode = ?').get(invoiceNumber, barcode)
+      ) {
+        seq = this.nextCounter('invoice_seq');
+        invoiceNumber = String(seq).padStart(6, '0');
+        barcode = `SC${invoiceNumber}`;
+      }
       const now = this.nowIso();
 
       const res = this.db.prepare(
@@ -2010,7 +2024,7 @@ export class ShinyCleanDB {
     for (let i = 0; i < csvRows.length; i++) {
       const row = csvRows[i];
       const lineNo = i + 2;
-      const extNum = String(row.invoice_ref || '').trim();
+      const extNum = normalizeInvoiceRef(row.invoice_ref);
       const pieceNo = String(row.piece_no || '').trim();
       if (!extNum) {
         errors.push({ line: lineNo, message: 'رقم فاتورة السجاد مفقود.' });
@@ -2059,6 +2073,12 @@ export class ShinyCleanDB {
       const existingCust = g.customer_phone
         ? this.db.prepare('SELECT id, name, account_code, tier FROM customers WHERE phone = ?').get(g.customer_phone)
         : null;
+      const existingInv = this.db
+        .prepare('SELECT id FROM invoices WHERE invoice_number = ? OR barcode = ?')
+        .get(g.invoice_ref, g.invoice_ref);
+      if (existingInv) {
+        errors.push({ line: 0, message: `الفاتورة ${g.invoice_ref}: رقم الفاتورة موجود مسبقاً في المنظومة.` });
+      }
       if (!existingCust && (!g.customer_name || !g.customer_phone)) {
         errors.push({ line: 0, message: `الفاتورة ${g.invoice_ref}: يلزم اسم العميل ورقم هاتفه للفاتورة الجديدة.` });
       }
@@ -2092,10 +2112,18 @@ export class ShinyCleanDB {
           ).run(accountCode, grp.customer_name || 'عميل مستورد', grp.customer_phone, now, now);
           cust = this.getCustomerById(Number(res.lastInsertRowid));
         }
-        // Build invoice directly inside same transaction
+        const invNum = normalizeInvoiceRef(grp.invoice_ref);
+        if (!invNum) {
+          throw new Error('يوجد رقم فاتورة فارغ في البيانات المستوردة.');
+        }
+        const exists = this.db
+          .prepare('SELECT id FROM invoices WHERE invoice_number = ? OR barcode = ?')
+          .get(invNum, invNum);
+        if (exists) {
+          throw new Error(`رقم الفاتورة (${invNum}) موجود مسبقاً في المنظومة.`);
+        }
         const seqInv = this.nextCounter('invoice_seq');
-        const invNum = String(seqInv).padStart(6, '0');
-        const barcode = `SC${invNum}`;
+        const barcode = invNum;
         const now = this.nowIso();
         const items = grp.items.map((it, idx) => {
           const priceRow = this.findPriceForItem(cust.tier, it.item_type || 'carpet', it.category || 'عادي');
@@ -2110,7 +2138,7 @@ export class ShinyCleanDB {
             piece_number: idx + 1,
             item_type: it.item_type || 'carpet',
             category: it.category || 'عادي',
-            defects_note: grp.invoice_ref ? `مرجع استيراد: ${grp.invoice_ref}` : '',
+            defects_note: it.piece_no ? `رقم القطعة بالملف: ${it.piece_no}` : '',
             ...computed,
           };
         });
@@ -2134,7 +2162,7 @@ export class ShinyCleanDB {
           totals.subtotal_dirhams,
           totals.total_dirhams,
           totals.remaining_dirhams,
-          `استيراد جملة — مرجع: ${grp.invoice_ref}`,
+          'استيراد جملة من ملف CSV',
           actor?.id ?? null,
           actor?.display_name ?? '',
           actor?.id ?? null,
@@ -2152,7 +2180,7 @@ export class ShinyCleanDB {
         }
         this.db.prepare(
           'INSERT INTO invoice_status_history (invoice_id, from_status, to_status, note, user_id, user_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
-        ).run(invId, 'import', 'waiting', `استيراد جملة (${grp.invoice_ref})`, actor?.id ?? null, actor?.display_name ?? '', now);
+        ).run(invId, 'import', 'waiting', `استيراد جملة (${invNum})`, actor?.id ?? null, actor?.display_name ?? '', now);
         created.push({ id: invId, invoice_number: invNum, barcode, total_dirhams: totals.total_dirhams });
       }
       this.audit(actor, 'bulk_import_invoices', 'invoice', 'batch', { count: created.length });

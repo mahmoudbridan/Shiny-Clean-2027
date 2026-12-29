@@ -197,3 +197,69 @@ test('end-to-end DB workflow: invoice, provisional finalize, wallet, closing, ba
     db.close();
   }
 });
+
+test('bulk invoice import preserves exact invoice numbers, rejects duplicates, and avoids auto-number collisions', () => {
+  const db = new ShinyCleanDB(':memory:');
+  try {
+    const manager = { id: 1, display_name: 'المدير', role: 'manager' };
+
+    const preview = db.previewBulkInvoices([
+      {
+        invoice_ref: '٤٥٠٩',
+        piece_no: '1',
+        length_cm: 200,
+        width_cm: 300,
+        customer_name: 'علي سالم',
+        customer_phone: '0911111111',
+        category: 'عادي',
+      },
+      {
+        invoice_ref: '000001',
+        piece_no: '1',
+        length_cm: 150,
+        width_cm: 200,
+        customer_name: 'منى أحمد',
+        customer_phone: '0922222222',
+        category: 'عادي',
+      },
+    ]);
+    assert.equal(preview.errors.length, 0);
+    assert.equal(preview.invoices[0].invoice_ref, '4509');
+    assert.equal(preview.invoices[1].invoice_ref, '000001');
+
+    const imported = db.commitBulkInvoices(preview.invoices, manager);
+    assert.equal(imported.length, 2);
+    assert.equal(imported[0].invoice_number, '4509');
+    assert.equal(imported[0].barcode, '4509');
+    assert.equal(imported[1].invoice_number, '000001');
+    assert.equal(imported[1].barcode, '000001');
+
+    const fetched = db.getInvoiceDetails('4509');
+    assert.equal(fetched.invoice_number, '4509');
+
+    // Duplicate invoice number must be flagged in preview and rejected on commit
+    const dupPreview = db.previewBulkInvoices([
+      {
+        invoice_ref: '4509',
+        piece_no: '1',
+        length_cm: 200,
+        width_cm: 200,
+        customer_name: 'علي سالم',
+        customer_phone: '0911111111',
+        category: 'عادي',
+      },
+    ]);
+    assert.equal(dupPreview.errors.length, 1);
+    assert.throws(() => db.commitBulkInvoices(dupPreview.invoices, manager));
+
+    // Normal invoice creation must skip already-imported '000001'
+    const cust = db.createCustomer({ name: 'خالد', phone: '0933333333' }, manager);
+    const nextInv = db.createInvoice(
+      { customer_id: cust.id, items: [{ item_type: 'carpet', category: 'عادي', length_cm: 200, width_cm: 200, quantity: 1 }] },
+      manager
+    );
+    assert.notEqual(nextInv.invoice_number, '000001');
+  } finally {
+    db.close();
+  }
+});

@@ -232,7 +232,7 @@ export async function renderImportExport(container, ctx) {
     return `
       ${data.errors.length ? `<div class="notice danger"><div><strong>أخطاء تمنع الحفظ:</strong><ul style="margin:6px 0 0;padding-right:18px;">${data.errors.map((er) => `<li>${esc(er.message)}</li>`).join('')}</ul></div></div>` : `<div class="notice success">البيانات سليمة وجاهزة للحفظ (${data.invoices.length} فاتورة).</div>`}
       <div class="table-wrap"><table class="data-table">
-        <thead><tr><th>المرجع</th><th>العميل</th><th>الهاتف</th><th>كود المغسلة</th><th>عدد القطع</th><th>التصنيف التلقائي</th></tr></thead>
+        <thead><tr><th>رقم الفاتورة</th><th>العميل</th><th>الهاتف</th><th>كود المغسلة</th><th>عدد القطع</th><th>التصنيف التلقائي</th></tr></thead>
         <tbody>${data.invoices.map((inv) => `<tr><td class="mono">${esc(inv.invoice_ref)}</td><td>${esc(inv.customer_name)} ${inv.customer_exists ? '' : '(جديد)'}</td><td class="mono">${esc(inv.customer_phone)}</td><td class="mono">${esc(inv.customer_sub_code || '—')}</td><td>${inv.items.length}</td><td>${inv.items.map((x) => `${esc(x.category)} (${Math.round(x.length_cm) / 100}×${Math.round(x.width_cm) / 100})`).join(' · ')}</td></tr>`).join('')}</tbody>
       </table></div>
     `;
