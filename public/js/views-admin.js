@@ -96,6 +96,36 @@ export async function renderImportExport(container, ctx) {
   let selectedRefs = new Set();
   let duplicateActions = new Map();
 
+  function normalizePreviewData(raw) {
+    if (!raw || !Array.isArray(raw.invoices)) return raw;
+    const isStaleServer = typeof raw.ready_count !== 'number' || typeof raw.duplicate_count !== 'number';
+    const invoices = raw.invoices.map((inv) => {
+      const isDuplicate = Boolean(inv.is_duplicate);
+      const missingCustomer = typeof inv.missing_customer === 'boolean'
+        ? inv.missing_customer
+        : (!isDuplicate && !inv.customer_exists && (!inv.customer_name || !inv.customer_phone));
+      const canImport = typeof inv.can_import === 'boolean'
+        ? inv.can_import
+        : (!isDuplicate && !missingCustomer);
+      const canSelect = typeof inv.can_select === 'boolean'
+        ? inv.can_select
+        : (isDuplicate || canImport);
+      return {
+        ...inv,
+        is_duplicate: isDuplicate,
+        missing_customer: missingCustomer,
+        can_import: canImport,
+        can_select: canSelect,
+      };
+    });
+    return {
+      ...raw,
+      is_stale_server: isStaleServer,
+      invoices,
+      errors: Array.isArray(raw.errors) ? raw.errors : [],
+    };
+  }
+
   function getSelectedInvoices() {
     if (!previewData) return [];
     return previewData.invoices
@@ -233,7 +263,9 @@ export async function renderImportExport(container, ctx) {
       const csvText = container.querySelector('#txt-csv-bulk').value.trim();
       if (!csvText) { toast('يرجى لصق بيانات CSV أو اختيار ملف أولاً.', 'warn'); return; }
       try {
-        previewData = await apiFetch('/api/import/invoices/preview', { method: 'POST', body: { csv_text: csvText } });
+        previewData = normalizePreviewData(
+          await apiFetch('/api/import/invoices/preview', { method: 'POST', body: { csv_text: csvText } })
+        );
         // Default: select new valid invoices only; duplicates stay unchecked unless user chooses them
         selectedRefs = new Set(previewData.invoices.filter((inv) => inv.can_import).map((inv) => inv.invoice_ref));
         duplicateActions = new Map(
@@ -325,6 +357,7 @@ export async function renderImportExport(container, ctx) {
     const selectableCount = data.invoices.filter((i) => i.can_select ?? i.can_import).length;
     const selectedCount = getSelectedInvoices().length;
     return `
+      ${data.is_stale_server ? `<div class="notice warn"><div><strong>تنبيه مهم:</strong> الخادم الذي يعمل في الخلفية من نسخة قديمة (قبل التحديث). لتفعيل كشف التكرار والدمج وحفظ أرقام الفواتير بدقة، استبدل مجلد <code>src</code> وملف <code>server.mjs</code> ثم أغلق <code>node.exe</code> من مدير المهام وأعد فتح المنظومة.</div></div>` : ''}
       ${data.errors.length ? `<div class="notice danger"><div><strong>أخطاء تمنع الحفظ (أصلحها أولاً):</strong><ul style="margin:6px 0 0;padding-right:18px;">${data.errors.map((er) => `<li>${esc(er.message)}</li>`).join('')}</ul></div></div>` : ''}
       <div class="notice ${selectableCount > 0 ? 'info' : 'warn'}" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
         <span>جديدة: <strong>${readyCount}</strong> · مكررة: <strong>${dupCount}</strong> · المختار للحفظ: <strong id="csv-selected-count">${selectedCount}</strong></span>
