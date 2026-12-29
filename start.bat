@@ -1,11 +1,11 @@
 @echo off
-chcp 65001 >nul
-title SHINY CLEAN - خادم المنظومة
+cd /d "%~dp0"
+title SHINY CLEAN Server
 echo ============================================
-echo   SHINY CLEAN - تشغيل خادم المنظومة المحلي
+echo   SHINY CLEAN - Local Server
 echo ============================================
-echo افتح المتصفح على العنوان: http://localhost:3000
-echo ولأجهزة الشبكة الداخلية: http://^<IP-الحاسوب^>:3000
+echo Open in browser:  http://localhost:3000
+echo LAN access:       http://^<PC-IP^>:3000
 echo.
 node --no-warnings server.mjs
 pause

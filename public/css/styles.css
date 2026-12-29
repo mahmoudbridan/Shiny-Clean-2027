@@ -1150,6 +1150,32 @@ table.data-table tbody tr:last-child td {
     margin: 0;
     font-size: 18px;
   }
+  .print-logo {
+    display: block;
+    max-width: 44mm;
+    max-height: 20mm;
+    width: auto;
+    height: auto;
+    margin: 0 auto 6px;
+    object-fit: contain;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+  .print-receipt-a5 .print-logo {
+    max-width: 56mm;
+    max-height: 26mm;
+  }
+  .print-label-logo {
+    display: block;
+    max-width: 30mm;
+    max-height: 12mm;
+    width: auto;
+    height: auto;
+    margin: 0 auto 4px;
+    object-fit: contain;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
   .print-badge {
     display: inline-block;
     border: 2px solid #000;

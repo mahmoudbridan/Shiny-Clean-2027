@@ -14,13 +14,45 @@ import {
   STATUS_MAP,
 } from './utils.js';
 
+const SAFE_LOGO_RE = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/;
+
+function renderPrintLogo(settings, className = 'print-logo') {
+  const url = String(settings?.logo_data_url || '').trim();
+  if (!url || !SAFE_LOGO_RE.test(url)) return '';
+  return `<img class="${className}" src="${esc(url)}" alt="${esc(settings?.business_name || 'SHINY CLEAN')}" />`;
+}
+
 function triggerPrint(html) {
   const root = document.getElementById('print-root');
   if (!root) return;
   root.innerHTML = html;
-  setTimeout(() => {
+
+  const imgs = [...root.querySelectorAll('img')];
+  let printed = false;
+  const doPrint = () => {
+    if (printed) return;
+    printed = true;
     window.print();
-  }, 80);
+  };
+
+  if (imgs.length === 0) {
+    setTimeout(doPrint, 80);
+    return;
+  }
+
+  const ready = imgs.map((img) => {
+    if (img.complete && img.naturalWidth > 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      img.addEventListener('load', resolve, { once: true });
+      img.addEventListener('error', resolve, { once: true });
+    });
+  });
+
+  const timer = setTimeout(doPrint, 800);
+  Promise.all(ready).then(() => {
+    clearTimeout(timer);
+    setTimeout(doPrint, 50);
+  });
 }
 
 export function printInvoice(invoice, settings, size = null) {
@@ -49,6 +81,7 @@ export function printInvoice(invoice, settings, size = null) {
   const html = `
     <div class="${cls}">
       <div class="print-header">
+        ${renderPrintLogo(settings, 'print-logo')}
         <h1>${esc(settings.business_name || 'SHINY CLEAN')}</h1>
         <div>${esc(settings.address || '')}</div>
         <div style="direction:ltr;">${esc(settings.phones || '')}</div>
@@ -104,6 +137,7 @@ export function printItemLabels(invoice, settings) {
       const code = it.barcode_label || `${invoice.barcode}-${it.piece_number}`;
       return `
         <div class="print-label-card">
+          ${renderPrintLogo(settings, 'print-label-logo')}
           <div style="font-weight:800;font-size:14px;">${esc(settings.business_name || 'SHINY CLEAN')}</div>
           ${invoice.is_provisional ? '<div class="print-badge" style="font-size:11px;margin:4px 0;">مبدئية</div>' : ''}
           ${invoice.is_express ? '<div class="print-badge" style="font-size:11px;margin:4px 0;">مستعجل</div>' : ''}
@@ -124,6 +158,7 @@ export function printReportHtml(title, subtitle, bodyHtml, settings) {
   triggerPrint(`
     <div class="print-receipt-a5">
       <div class="print-header">
+        ${renderPrintLogo(settings, 'print-logo')}
         <h1>${esc(settings.business_name || 'SHINY CLEAN')}</h1>
         <div style="font-size:14px;font-weight:700;">${esc(title)}</div>
         <div style="font-size:11.5px;">${esc(subtitle)}</div>

@@ -296,26 +296,35 @@ export async function renderNewInvoice(container, ctx) {
   const cur = ctx.catalog.settings.currency_label || 'د.ل';
   const zones = (ctx.catalog.delivery_zones || []).filter((z) => z.active);
 
-  const state = {
-    customer: null,
-    is_provisional: false,
-    is_express: false,
-    express_fee_dirhams: 0,
-    expected_delivery_at: '',
-    customer_sub_code: '',
-    discount_dirhams: 0,
-    delivery_required: false,
-    delivery_zone_id: zones[0]?.id || '',
-    delivery_address: '',
-    delivery_scheduled_at: '',
-    delivery_driver: '',
-    initial_payment_method: 'cash',
-    initial_payment_dirhams: 0,
-    use_credit: false,
-    start_washing: false,
-    notes: '',
-    items: [createBlankItem('individual', ctx.catalog)],
-  };
+  function createInitialState() {
+    return {
+      customer: null,
+      is_provisional: false,
+      is_express: false,
+      express_fee_dirhams: 0,
+      expected_delivery_at: '',
+      customer_sub_code: '',
+      discount_dirhams: 0,
+      delivery_required: false,
+      delivery_zone_id: zones[0]?.id || '',
+      delivery_address: '',
+      delivery_scheduled_at: '',
+      delivery_driver: '',
+      initial_payment_method: 'cash',
+      initial_payment_dirhams: 0,
+      use_credit: false,
+      start_washing: false,
+      notes: '',
+      items: [createBlankItem('individual', ctx.catalog)],
+    };
+  }
+
+  let state = createInitialState();
+
+  function resetForm() {
+    state = createInitialState();
+    render();
+  }
 
   function createBlankItem(tier, catalog, copyFrom = null) {
     const itemType = copyFrom?.item_type || 'carpet';
@@ -834,6 +843,7 @@ export async function renderNewInvoice(container, ctx) {
           },
         });
         toast(`تم حفظ الفاتورة رقم ${created.invoice_number}`, 'success');
+        resetForm();
         openInvoiceDetailModal(ctx, created.id, () => ctx.navigate('invoices'));
       } catch (err) {
         toast(err.message, 'error');
