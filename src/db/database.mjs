@@ -35,6 +35,13 @@ function normalizeInvoiceRef(input) {
     .trim();
 }
 
+function canonicalInvoiceKey(input) {
+  const norm = normalizeInvoiceRef(input);
+  if (!norm) return '';
+  if (/^\d+$/.test(norm)) return `n:${norm.replace(/^0+/, '') || '0'}`;
+  return `s:${norm.toLowerCase()}`;
+}
+
 export const DEFAULT_SETTINGS = {
   business_name: 'SHINY CLEAN',
   phones: '091-000-0000 / 092-000-0000',
@@ -947,7 +954,9 @@ export class ShinyCleanDB {
       let invoiceNumber = String(seq).padStart(6, '0');
       let barcode = `SC${invoiceNumber}`;
       while (
-        this.db.prepare('SELECT 1 FROM invoices WHERE invoice_number = ? OR barcode = ?').get(invoiceNumber, barcode)
+        this.findInvoiceSeqTaken(seq) ||
+        this.findInvoiceConflict(invoiceNumber) ||
+        this.findInvoiceConflict(barcode)
       ) {
         seq = this.nextCounter('invoice_seq');
         invoiceNumber = String(seq).padStart(6, '0');
@@ -2016,6 +2025,59 @@ export class ShinyCleanDB {
 
   /* ================= BULK INVOICE IMPORT ================= */
 
+  findInvoiceSeqTaken(seq) {
+    return Boolean(this.db.prepare('SELECT 1 FROM invoices WHERE invoice_seq = ?').get(seq));
+  }
+
+  findInvoiceConflict(rawRef) {
+    const norm = normalizeInvoiceRef(rawRef);
+    if (!norm) return null;
+    const direct = this.db
+      .prepare('SELECT id, invoice_number, barcode, customer_id FROM invoices WHERE LOWER(invoice_number) = LOWER(?) OR LOWER(barcode) = LOWER(?)')
+      .get(norm, norm);
+    if (direct) return direct;
+    if (/^\d+$/.test(norm)) {
+      const stripped = norm.replace(/^0+/, '') || '0';
+      const numVal = Number(stripped);
+      if (Number.isSafeInteger(numVal)) {
+        const numericMatch = this.db
+          .prepare(
+            `SELECT id, invoice_number, barcode, customer_id FROM invoices
+             WHERE (invoice_number NOT GLOB '*[^0-9]*' AND CAST(invoice_number AS INTEGER) = ?)
+                OR (barcode NOT GLOB '*[^0-9]*' AND CAST(barcode AS INTEGER) = ?)`
+          )
+          .get(numVal, numVal);
+        if (numericMatch) return numericMatch;
+      }
+    }
+    return null;
+  }
+
+  allocateDuplicateInvoiceCode(baseNum) {
+    const cleanBase = normalizeInvoiceRef(baseNum);
+    let idx = 1;
+    while (idx < 10000) {
+      const displayNum = `${cleanBase}-مكرر-${idx}`;
+      const asciiBarcode = `${cleanBase}-D${idx}`;
+      if (!this.findInvoiceConflict(displayNum) && !this.findInvoiceConflict(asciiBarcode)) {
+        return { invoiceNumber: displayNum, barcode: asciiBarcode };
+      }
+      idx += 1;
+    }
+    throw new Error(`تعذر توليد رمز مكرر فريد للفاتورة ${cleanBase}.`);
+  }
+
+  allocateFreeInvoiceSeq(preferredNum = null) {
+    if (preferredNum !== null && Number.isSafeInteger(preferredNum) && preferredNum > 0) {
+      if (!this.findInvoiceSeqTaken(preferredNum)) return preferredNum;
+    }
+    let seq = this.nextCounter('invoice_seq');
+    while (this.findInvoiceSeqTaken(seq)) {
+      seq = this.nextCounter('invoice_seq');
+    }
+    return seq;
+  }
+
   previewBulkInvoices(csvRows) {
     const rules = this.listClassificationRules();
     const groups = new Map();
@@ -2025,7 +2087,7 @@ export class ShinyCleanDB {
       const row = csvRows[i];
       const lineNo = i + 2;
       const extNum = normalizeInvoiceRef(row.invoice_ref);
-      const pieceNo = String(row.piece_no || '').trim();
+      const pieceNo = normalizeInvoiceRef(row.piece_no);
       if (!extNum) {
         errors.push({ line: lineNo, message: 'رقم فاتورة السجاد مفقود.' });
         continue;
@@ -2038,7 +2100,7 @@ export class ShinyCleanDB {
         errors.push({ line: lineNo, message: `السطر ${lineNo}: قياس ناقص أو غير صالح.` });
         continue;
       }
-      const key = extNum;
+      const key = canonicalInvoiceKey(extNum);
       if (!groups.has(key)) {
         groups.set(key, {
           invoice_ref: extNum,
@@ -2051,7 +2113,7 @@ export class ShinyCleanDB {
       }
       const g = groups.get(key);
       if (g.seenPieces.has(pieceNo)) {
-        errors.push({ line: lineNo, message: `السطر ${lineNo}: ترقيم سجادة مكرر (${pieceNo}) في الفاتورة ${extNum}.` });
+        errors.push({ line: lineNo, message: `السطر ${lineNo}: ترقيم سجادة مكرر (${pieceNo}) في الفاتورة ${g.invoice_ref}.` });
         continue;
       }
       g.seenPieces.add(pieceNo);
@@ -2069,17 +2131,20 @@ export class ShinyCleanDB {
     }
 
     const invoices = [];
+    let duplicateCount = 0;
+    let readyCount = 0;
     for (const g of groups.values()) {
       const existingCust = g.customer_phone
         ? this.db.prepare('SELECT id, name, account_code, tier FROM customers WHERE phone = ?').get(g.customer_phone)
         : null;
-      const existingInv = this.db
-        .prepare('SELECT id FROM invoices WHERE invoice_number = ? OR barcode = ?')
-        .get(g.invoice_ref, g.invoice_ref);
-      if (existingInv) {
-        errors.push({ line: 0, message: `الفاتورة ${g.invoice_ref}: رقم الفاتورة موجود مسبقاً في المنظومة.` });
-      }
-      if (!existingCust && (!g.customer_name || !g.customer_phone)) {
+      const conflict = this.findInvoiceConflict(g.invoice_ref);
+      const isDuplicate = Boolean(conflict);
+      const missingCustomer = !isDuplicate && !existingCust && (!g.customer_name || !g.customer_phone);
+      if (isDuplicate) duplicateCount += 1;
+      const canImport = !isDuplicate && !missingCustomer;
+      const canSelect = isDuplicate || canImport;
+      if (canImport) readyCount += 1;
+      if (missingCustomer) {
         errors.push({ line: 0, message: `الفاتورة ${g.invoice_ref}: يلزم اسم العميل ورقم هاتفه للفاتورة الجديدة.` });
       }
       invoices.push({
@@ -2088,43 +2153,162 @@ export class ShinyCleanDB {
         customer_phone: g.customer_phone,
         customer_sub_code: g.customer_sub_code,
         customer_exists: Boolean(existingCust),
+        is_duplicate: isDuplicate,
+        existing_invoice_number: conflict ? conflict.invoice_number : '',
+        missing_customer: missingCustomer,
+        can_import: canImport,
+        can_select: canSelect,
         items: g.items,
       });
     }
 
-    return { invoices, errors };
+    return { invoices, errors, duplicate_count: duplicateCount, ready_count: readyCount };
   }
 
-  commitBulkInvoices(invoices, actor) {
+  commitBulkInvoicesWithReport(invoices, actor) {
     const created = [];
+    const merged = [];
+    const skipped = [];
+    const seenInBatch = new Set();
     this.tx(() => {
       for (const grp of invoices) {
+        const invNum = normalizeInvoiceRef(grp.invoice_ref);
+        if (!invNum) {
+          throw new Error('يوجد رقم فاتورة فارغ في البيانات المستوردة.');
+        }
+        const action = grp.duplicate_action === 'copy' || grp.duplicate_action === 'merge' ? grp.duplicate_action : 'skip';
+        const batchKey = canonicalInvoiceKey(invNum);
+        if (seenInBatch.has(batchKey) && action === 'skip') {
+          skipped.push({ invoice_ref: invNum, reason: 'duplicate_in_batch' });
+          continue;
+        }
+        seenInBatch.add(batchKey);
+
+        const conflict = this.findInvoiceConflict(invNum);
+        if (conflict && action === 'skip') {
+          skipped.push({ invoice_ref: invNum, existing_invoice_number: conflict.invoice_number, reason: 'already_exists' });
+          continue;
+        }
+
+        const now = this.nowIso();
+
+        // Option 1: Merge imported items into the existing invoice with continued piece numbering
+        if (conflict && action === 'merge') {
+          const existingInv = this.db.prepare('SELECT * FROM invoices WHERE id = ?').get(conflict.id);
+          if (!existingInv || existingInv.status === 'cancelled') {
+            throw new Error(`لا يمكن دمج قطع داخل الفاتورة الملغاة (${conflict.invoice_number}).`);
+          }
+          const existingCust = this.getCustomerById(existingInv.customer_id);
+          const maxRow = this.db
+            .prepare('SELECT COALESCE(MAX(piece_number), 0) AS max_piece FROM invoice_items WHERE invoice_id = ?')
+            .get(existingInv.id);
+          const startPiece = Number(maxRow?.max_piece || 0);
+          const insItem = this.db.prepare(
+            `INSERT INTO invoice_items
+             (invoice_id, piece_number, item_type, category, pricing_mode, length_cm, width_cm, area_cm2, quantity, unit_price_dirhams, line_total_dirhams, defects_note, barcode_label)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          );
+          for (let idx = 0; idx < grp.items.length; idx++) {
+            const it = grp.items[idx];
+            const priceRow = this.findPriceForItem(existingCust.tier, it.item_type || 'carpet', it.category || 'عادي');
+            const computed = calcItemValues({
+              pricing_mode: 'area',
+              length_cm: it.length_cm,
+              width_cm: it.width_cm,
+              quantity: 1,
+              unit_price_dirhams: priceRow?.price_dirhams || 5000,
+            });
+            const pieceNo = startPiece + idx + 1;
+            const note = it.piece_no ? `مدمجة من ملف الاستيراد — قطعة ${it.piece_no}` : 'مدمجة من ملف الاستيراد';
+            insItem.run(
+              existingInv.id,
+              pieceNo,
+              it.item_type || 'carpet',
+              it.category || 'عادي',
+              computed.pricing_mode,
+              computed.length_cm,
+              computed.width_cm,
+              computed.area_cm2,
+              computed.quantity,
+              computed.unit_price_dirhams,
+              computed.line_total_dirhams,
+              note,
+              `${existingInv.barcode}-${pieceNo}`
+            );
+          }
+          const allItems = this.db.prepare('SELECT line_total_dirhams FROM invoice_items WHERE invoice_id = ?').all(existingInv.id);
+          const totals = calcInvoiceTotals({
+            items: allItems,
+            discountDirhams: existingInv.discount_dirhams,
+            expressFeeDirhams: existingInv.express_fee_dirhams,
+            deliveryFeeDirhams: existingInv.delivery_fee_dirhams,
+            storageFeeDirhams: existingInv.storage_fee_dirhams,
+            paidDirhams: existingInv.paid_dirhams,
+          });
+          const newRemaining = Math.max(0, totals.total_dirhams - existingInv.paid_dirhams - existingInv.credit_applied_dirhams);
+          this.db
+            .prepare(
+              'UPDATE invoices SET subtotal_dirhams = ?, total_dirhams = ?, remaining_dirhams = ?, updated_by = ?, updated_at = ? WHERE id = ?'
+            )
+            .run(totals.subtotal_dirhams, totals.total_dirhams, newRemaining, actor?.id ?? null, now, existingInv.id);
+          this.db
+            .prepare(
+              'INSERT INTO invoice_status_history (invoice_id, from_status, to_status, note, user_id, user_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+            )
+            .run(
+              existingInv.id,
+              existingInv.status,
+              existingInv.status,
+              `دمج ${grp.items.length} قطعة من الاستيراد (${invNum})`,
+              actor?.id ?? null,
+              actor?.display_name ?? '',
+              now
+            );
+          merged.push({
+            id: existingInv.id,
+            invoice_number: existingInv.invoice_number,
+            added_items: grp.items.length,
+            total_dirhams: totals.total_dirhams,
+          });
+          continue;
+        }
+
+        // Option 2 (copy) or New invoice
         let cust = grp.customer_phone
           ? this.db.prepare('SELECT * FROM customers WHERE phone = ?').get(grp.customer_phone)
           : null;
+        if (!cust && conflict && action === 'copy') {
+          cust = this.getCustomerById(conflict.customer_id);
+        }
         if (!cust) {
           const seq = this.nextCounter('customer_account');
           const accountCode = `SC-${String(seq).padStart(4, '0')}`;
-          const now = this.nowIso();
           const res = this.db.prepare(
             `INSERT INTO customers (account_code, name, phone, tier, address, created_at, updated_at)
              VALUES (?, ?, ?, 'individual', '', ?, ?)`
           ).run(accountCode, grp.customer_name || 'عميل مستورد', grp.customer_phone, now, now);
           cust = this.getCustomerById(Number(res.lastInsertRowid));
         }
-        const invNum = normalizeInvoiceRef(grp.invoice_ref);
-        if (!invNum) {
-          throw new Error('يوجد رقم فاتورة فارغ في البيانات المستوردة.');
+
+        const isDuplicateCopy = Boolean(conflict) && action === 'copy';
+        let finalInvNum = invNum;
+        let finalBarcode = invNum;
+        let seqInv;
+        let invoiceNote = 'استيراد جملة من ملف CSV';
+        let historyNote = `استيراد جملة (${invNum})`;
+
+        if (isDuplicateCopy) {
+          const dupCodes = this.allocateDuplicateInvoiceCode(conflict.invoice_number || invNum);
+          finalInvNum = dupCodes.invoiceNumber;
+          finalBarcode = dupCodes.barcode;
+          seqInv = this.allocateFreeInvoiceSeq(null);
+          invoiceNote = `استيراد جملة — نسخة مكررة من الفاتورة رقم ${conflict.invoice_number || invNum}`;
+          historyNote = `استيراد جملة — مكررة من (${conflict.invoice_number || invNum})`;
+        } else {
+          const preferredSeq = /^\d+$/.test(invNum) ? Number(invNum.replace(/^0+/, '') || '0') : null;
+          seqInv = this.allocateFreeInvoiceSeq(preferredSeq);
         }
-        const exists = this.db
-          .prepare('SELECT id FROM invoices WHERE invoice_number = ? OR barcode = ?')
-          .get(invNum, invNum);
-        if (exists) {
-          throw new Error(`رقم الفاتورة (${invNum}) موجود مسبقاً في المنظومة.`);
-        }
-        const seqInv = this.nextCounter('invoice_seq');
-        const barcode = invNum;
-        const now = this.nowIso();
+
         const items = grp.items.map((it, idx) => {
           const priceRow = this.findPriceForItem(cust.tier, it.item_type || 'carpet', it.category || 'عادي');
           const computed = calcItemValues({
@@ -2154,15 +2338,15 @@ export class ShinyCleanDB {
           ) VALUES (?, ?, ?, ?, ?, 0, 'waiting', 0, 0, ?, '', ?, 0, 0, 0, ?, 0, ?, 0, 'unpaid', ?, ?, ?, ?, ?, ?)`
         ).run(
           seqInv,
-          invNum,
-          barcode,
+          finalInvNum,
+          finalBarcode,
           cust.id,
           grp.customer_sub_code || '',
           now,
           totals.subtotal_dirhams,
           totals.total_dirhams,
           totals.remaining_dirhams,
-          'استيراد جملة من ملف CSV',
+          invoiceNote,
           actor?.id ?? null,
           actor?.display_name ?? '',
           actor?.id ?? null,
@@ -2176,16 +2360,31 @@ export class ShinyCleanDB {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         );
         for (const it of items) {
-          insItem.run(invId, it.piece_number, it.item_type, it.category, it.pricing_mode, it.length_cm, it.width_cm, it.area_cm2, it.quantity, it.unit_price_dirhams, it.line_total_dirhams, it.defects_note, `${barcode}-${it.piece_number}`);
+          insItem.run(invId, it.piece_number, it.item_type, it.category, it.pricing_mode, it.length_cm, it.width_cm, it.area_cm2, it.quantity, it.unit_price_dirhams, it.line_total_dirhams, it.defects_note, `${finalBarcode}-${it.piece_number}`);
         }
         this.db.prepare(
           'INSERT INTO invoice_status_history (invoice_id, from_status, to_status, note, user_id, user_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
-        ).run(invId, 'import', 'waiting', `استيراد جملة (${invNum})`, actor?.id ?? null, actor?.display_name ?? '', now);
-        created.push({ id: invId, invoice_number: invNum, barcode, total_dirhams: totals.total_dirhams });
+        ).run(invId, 'import', 'waiting', historyNote, actor?.id ?? null, actor?.display_name ?? '', now);
+        created.push({
+          id: invId,
+          invoice_number: finalInvNum,
+          invoice_seq: seqInv,
+          barcode: finalBarcode,
+          is_duplicate_copy: isDuplicateCopy,
+          total_dirhams: totals.total_dirhams,
+        });
       }
-      this.audit(actor, 'bulk_import_invoices', 'invoice', 'batch', { count: created.length });
+      this.audit(actor, 'bulk_import_invoices', 'invoice', 'batch', {
+        created: created.length,
+        merged: merged.length,
+        skipped: skipped.length,
+      });
     });
-    return created;
+    return { created, merged, skipped };
+  }
+
+  commitBulkInvoices(invoices, actor) {
+    return this.commitBulkInvoicesWithReport(invoices, actor).created;
   }
 
   /* ================= AUDIT LOGS & BACKUP / RESTORE ================= */

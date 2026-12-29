@@ -230,17 +230,20 @@ test('bulk invoice import preserves exact invoice numbers, rejects duplicates, a
     const imported = db.commitBulkInvoices(preview.invoices, manager);
     assert.equal(imported.length, 2);
     assert.equal(imported[0].invoice_number, '4509');
+    assert.equal(imported[0].invoice_seq, 4509);
     assert.equal(imported[0].barcode, '4509');
     assert.equal(imported[1].invoice_number, '000001');
+    assert.equal(imported[1].invoice_seq, 1);
     assert.equal(imported[1].barcode, '000001');
 
     const fetched = db.getInvoiceDetails('4509');
     assert.equal(fetched.invoice_number, '4509');
+    assert.equal(fetched.invoice_seq, 4509);
 
-    // Duplicate invoice number must be flagged in preview and rejected on commit
+    // Duplicate invoice number (including leading zeros) is flagged as duplicate (not added) without blocking new invoices
     const dupPreview = db.previewBulkInvoices([
       {
-        invoice_ref: '4509',
+        invoice_ref: '004509',
         piece_no: '1',
         length_cm: 200,
         width_cm: 200,
@@ -248,17 +251,98 @@ test('bulk invoice import preserves exact invoice numbers, rejects duplicates, a
         customer_phone: '0911111111',
         category: 'عادي',
       },
+      {
+        invoice_ref: '5001',
+        piece_no: '1',
+        length_cm: 200,
+        width_cm: 200,
+        customer_name: 'طارق علي',
+        customer_phone: '0977777777',
+        category: 'عادي',
+      },
     ]);
-    assert.equal(dupPreview.errors.length, 1);
-    assert.throws(() => db.commitBulkInvoices(dupPreview.invoices, manager));
+    assert.equal(dupPreview.duplicate_count, 1);
+    assert.equal(dupPreview.ready_count, 1);
+    assert.equal(dupPreview.invoices[0].is_duplicate, true);
+    assert.equal(dupPreview.invoices[0].can_import, false);
+    assert.equal(dupPreview.invoices[0].can_select, true);
+    assert.equal(dupPreview.invoices[1].is_duplicate, false);
+    assert.equal(dupPreview.invoices[1].can_import, true);
 
-    // Normal invoice creation must skip already-imported '000001'
+    const dupReport = db.commitBulkInvoicesWithReport(dupPreview.invoices, manager);
+    assert.equal(dupReport.created.length, 1);
+    assert.equal(dupReport.created[0].invoice_number, '5001');
+    assert.equal(dupReport.skipped.length, 1);
+    assert.equal(dupReport.skipped[0].invoice_ref, '004509');
+
+    // User explicitly selects a duplicate invoice to COPY with duplicate tag
+    const copyReport = db.commitBulkInvoicesWithReport(
+      [
+        {
+          invoice_ref: '4509',
+          duplicate_action: 'copy',
+          customer_name: 'علي سالم',
+          customer_phone: '0911111111',
+          items: [{ piece_no: '1', length_cm: 200, width_cm: 200 }],
+        },
+      ],
+      manager
+    );
+    assert.equal(copyReport.created.length, 1);
+    assert.equal(copyReport.created[0].invoice_number, '4509-مكرر-1');
+    assert.equal(copyReport.created[0].barcode, '4509-D1');
+    assert.equal(copyReport.created[0].is_duplicate_copy, true);
+
+    // User explicitly selects a duplicate invoice to MERGE its items into the existing invoice
+    const beforeMerge = db.getInvoiceDetails('4509');
+    const mergeReport = db.commitBulkInvoicesWithReport(
+      [
+        {
+          invoice_ref: '004509',
+          duplicate_action: 'merge',
+          customer_name: 'علي سالم',
+          customer_phone: '0911111111',
+          items: [{ piece_no: '2', length_cm: 200, width_cm: 250 }],
+        },
+      ],
+      manager
+    );
+    assert.equal(mergeReport.merged.length, 1);
+    assert.equal(mergeReport.merged[0].invoice_number, '4509');
+    const afterMerge = db.getInvoiceDetails('4509');
+    assert.equal(afterMerge.items.length, beforeMerge.items.length + 1);
+    assert.equal(afterMerge.total_dirhams, beforeMerge.total_dirhams + 25000);
+
+    // In-batch duplicate invoice numbers (e.g. '77' and '0077') import only the first and skip the second
+    const batchReport = db.commitBulkInvoicesWithReport(
+      [
+        { invoice_ref: '77', customer_name: 'أ', customer_phone: '0944444444', items: [{ piece_no: '1', length_cm: 200, width_cm: 200 }] },
+        { invoice_ref: '0077', customer_name: 'ب', customer_phone: '0955555555', items: [{ piece_no: '1', length_cm: 200, width_cm: 200 }] },
+      ],
+      manager
+    );
+    assert.equal(batchReport.created.length, 1);
+    assert.equal(batchReport.created[0].invoice_number, '77');
+    assert.equal(batchReport.skipped.length, 1);
+    assert.equal(batchReport.skipped[0].reason, 'duplicate_in_batch');
+
+    // Same invoice number with different leading zeros in preview merges into ONE invoice (never duplicated)
+    const mergedPreview = db.previewBulkInvoices([
+      { invoice_ref: '88', piece_no: '1', length_cm: 200, width_cm: 200, customer_name: 'سعيد', customer_phone: '0966666666', category: 'عادي' },
+      { invoice_ref: '0088', piece_no: '2', length_cm: 250, width_cm: 300, customer_name: 'سعيد', customer_phone: '0966666666', category: 'عادي' },
+    ]);
+    assert.equal(mergedPreview.errors.length, 0);
+    assert.equal(mergedPreview.invoices.length, 1);
+    assert.equal(mergedPreview.invoices[0].items.length, 2);
+
+    // Normal invoice creation must skip already-imported '000001' and seq 1
     const cust = db.createCustomer({ name: 'خالد', phone: '0933333333' }, manager);
     const nextInv = db.createInvoice(
       { customer_id: cust.id, items: [{ item_type: 'carpet', category: 'عادي', length_cm: 200, width_cm: 200, quantity: 1 }] },
       manager
     );
     assert.notEqual(nextInv.invoice_number, '000001');
+    assert.notEqual(nextInv.invoice_seq, 1);
   } finally {
     db.close();
   }

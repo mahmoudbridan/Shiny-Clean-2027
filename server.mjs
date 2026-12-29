@@ -835,8 +835,15 @@ async function handleApi(req, res, url) {
       if (!Array.isArray(body.invoices) || body.invoices.length === 0) {
         return sendJson(res, 400, { error: 'لا توجد فواتير صالحة للحفظ.' });
       }
-      const created = db.commitBulkInvoices(body.invoices, session.user);
-      return sendJson(res, 201, { created_count: created.length, invoices: created });
+      const { created, merged, skipped } = db.commitBulkInvoicesWithReport(body.invoices, session.user);
+      return sendJson(res, 201, {
+        created_count: created.length,
+        merged_count: merged.length,
+        skipped_count: skipped.length,
+        invoices: created,
+        merged,
+        skipped,
+      });
     }
 
     /* ---------- BACKUP / RESTORE (MANAGER ONLY) ---------- */

@@ -93,6 +93,29 @@ export async function renderMessages(container, ctx) {
 
 export async function renderImportExport(container, ctx) {
   let previewData = null;
+  let selectedRefs = new Set();
+  let duplicateActions = new Map();
+
+  function getSelectedInvoices() {
+    if (!previewData) return [];
+    return previewData.invoices
+      .filter((inv) => (inv.can_select ?? inv.can_import) && selectedRefs.has(inv.invoice_ref))
+      .map((inv) => ({
+        ...inv,
+        duplicate_action: inv.is_duplicate ? (duplicateActions.get(inv.invoice_ref) || 'copy') : 'skip',
+      }));
+  }
+
+  function syncSelectionUi() {
+    const chosen = getSelectedInvoices();
+    const saveBtn = container.querySelector('#btn-commit-csv');
+    if (saveBtn) {
+      saveBtn.textContent = `حفظ الفواتير المختارة (${chosen.length})`;
+      saveBtn.disabled = chosen.length === 0 || (previewData?.errors?.length || 0) > 0;
+    }
+    const countLabel = container.querySelector('#csv-selected-count');
+    if (countLabel) countLabel.textContent = String(chosen.length);
+  }
 
   async function render() {
     const backups = await apiFetch('/api/backup/list').catch(() => []);
@@ -147,7 +170,7 @@ export async function renderImportExport(container, ctx) {
         </div>
         <div class="btn-row">
           <button type="button" class="btn btn-cyan" id="btn-preview-csv">معاينة وتحقق قبل الحفظ</button>
-          ${previewData && previewData.invoices.length > 0 && previewData.errors.length === 0 ? `<button type="button" class="btn btn-primary" id="btn-commit-csv">حفظ الفواتير (${previewData.invoices.length})</button>` : ''}
+          ${previewData && previewData.invoices.some((i) => i.can_select ?? i.can_import) ? `<button type="button" class="btn btn-primary" id="btn-commit-csv" ${getSelectedInvoices().length === 0 || previewData.errors.length > 0 ? 'disabled' : ''}>حفظ الفواتير المختارة (${getSelectedInvoices().length})</button>` : ''}
         </div>
         <div id="csv-preview-area" style="margin-top:16px;">
           ${renderPreview(previewData)}
@@ -211,29 +234,141 @@ export async function renderImportExport(container, ctx) {
       if (!csvText) { toast('يرجى لصق بيانات CSV أو اختيار ملف أولاً.', 'warn'); return; }
       try {
         previewData = await apiFetch('/api/import/invoices/preview', { method: 'POST', body: { csv_text: csvText } });
+        // Default: select new valid invoices only; duplicates stay unchecked unless user chooses them
+        selectedRefs = new Set(previewData.invoices.filter((inv) => inv.can_import).map((inv) => inv.invoice_ref));
+        duplicateActions = new Map(
+          previewData.invoices.filter((inv) => inv.is_duplicate).map((inv) => [inv.invoice_ref, 'copy'])
+        );
         const keepText = csvText;
         await render();
         container.querySelector('#txt-csv-bulk').value = keepText;
       } catch (err) { toast(err.message, 'error'); }
     });
 
-    container.querySelector('#btn-commit-csv')?.addEventListener('click', async () => {
+    function rerenderPreviewOnly() {
+      const area = container.querySelector('#csv-preview-area');
+      if (area) area.innerHTML = renderPreview(previewData);
+      bindPreviewEvents();
+      syncSelectionUi();
+    }
+
+    function bindPreviewEvents() {
+      container.querySelector('#btn-sel-new-csv')?.addEventListener('click', () => {
+        if (!previewData) return;
+        selectedRefs = new Set(previewData.invoices.filter((inv) => inv.can_import).map((inv) => inv.invoice_ref));
+        rerenderPreviewOnly();
+      });
+
+      container.querySelector('#btn-sel-all-csv')?.addEventListener('click', () => {
+        if (!previewData) return;
+        selectedRefs = new Set(
+          previewData.invoices.filter((inv) => inv.can_select ?? inv.can_import).map((inv) => inv.invoice_ref)
+        );
+        rerenderPreviewOnly();
+      });
+
+      container.querySelector('#btn-sel-none-csv')?.addEventListener('click', () => {
+        selectedRefs.clear();
+        rerenderPreviewOnly();
+      });
+
+      container.querySelectorAll('[data-csv-pick]').forEach((cb) => {
+        cb.addEventListener('change', () => {
+          const ref = cb.dataset.csvPick;
+          if (cb.checked) selectedRefs.add(ref);
+          else selectedRefs.delete(ref);
+          rerenderPreviewOnly();
+        });
+      });
+
+      container.querySelectorAll('[data-dup-action]').forEach((sel) => {
+        sel.addEventListener('change', () => {
+          duplicateActions.set(sel.dataset.dupAction, sel.value);
+        });
+      });
+    }
+
+    bindPreviewEvents();
+
+    container.querySelector('#btn-commit-csv')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      const toCommit = getSelectedInvoices();
+      if (!previewData || previewData.errors.length > 0 || toCommit.length === 0) return;
+      btn.disabled = true;
+      btn.textContent = 'جاري الحفظ...';
       try {
-        const res = await apiFetch('/api/import/invoices/commit', { method: 'POST', body: { invoices: previewData.invoices } });
-        toast(`تم استيراد ${res.created_count} فاتورة بنجاح.`, 'success');
+        const res = await apiFetch('/api/import/invoices/commit', { method: 'POST', body: { invoices: toCommit } });
+        const parts = [];
+        if (res.created_count > 0) parts.push(`تم حفظ ${res.created_count} فاتورة`);
+        if (res.merged_count > 0) parts.push(`ودمج ${res.merged_count} مع فواتير سابقة`);
+        if (res.skipped_count > 0) parts.push(`وتجاهل ${res.skipped_count} مكررة`);
+        toast(parts.length ? `${parts.join(' ')}.` : 'لم يتم إجراء أي تغييرات.', 'success');
         previewData = null;
+        selectedRefs.clear();
+        duplicateActions.clear();
+        const txt = container.querySelector('#txt-csv-bulk');
+        if (txt) txt.value = '';
+        const fileInp = container.querySelector('#inp-csv-file');
+        if (fileInp) fileInp.value = '';
         render();
-      } catch (err) { toast(err.message, 'error'); }
+      } catch (err) {
+        toast(err.message, 'error');
+        syncSelectionUi();
+      }
     });
   }
 
   function renderPreview(data) {
     if (!data) return '';
+    const dupCount = data.invoices.filter((i) => i.is_duplicate).length;
+    const readyCount = data.invoices.filter((i) => i.can_import).length;
+    const selectableCount = data.invoices.filter((i) => i.can_select ?? i.can_import).length;
+    const selectedCount = getSelectedInvoices().length;
     return `
-      ${data.errors.length ? `<div class="notice danger"><div><strong>أخطاء تمنع الحفظ:</strong><ul style="margin:6px 0 0;padding-right:18px;">${data.errors.map((er) => `<li>${esc(er.message)}</li>`).join('')}</ul></div></div>` : `<div class="notice success">البيانات سليمة وجاهزة للحفظ (${data.invoices.length} فاتورة).</div>`}
+      ${data.errors.length ? `<div class="notice danger"><div><strong>أخطاء تمنع الحفظ (أصلحها أولاً):</strong><ul style="margin:6px 0 0;padding-right:18px;">${data.errors.map((er) => `<li>${esc(er.message)}</li>`).join('')}</ul></div></div>` : ''}
+      <div class="notice ${selectableCount > 0 ? 'info' : 'warn'}" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+        <span>جديدة: <strong>${readyCount}</strong> · مكررة: <strong>${dupCount}</strong> · المختار للحفظ: <strong id="csv-selected-count">${selectedCount}</strong></span>
+        ${selectableCount > 0 ? `
+          <div class="btn-row">
+            ${readyCount > 0 ? `<button type="button" class="btn btn-sm" id="btn-sel-new-csv">تحديد الجديدة فقط</button>` : ''}
+            <button type="button" class="btn btn-sm" id="btn-sel-all-csv">تحديد الكل (شامل المكررة)</button>
+            <button type="button" class="btn btn-sm" id="btn-sel-none-csv">إلغاء التحديد</button>
+          </div>
+        ` : ''}
+      </div>
       <div class="table-wrap"><table class="data-table">
-        <thead><tr><th>رقم الفاتورة</th><th>العميل</th><th>الهاتف</th><th>كود المغسلة</th><th>عدد القطع</th><th>التصنيف التلقائي</th></tr></thead>
-        <tbody>${data.invoices.map((inv) => `<tr><td class="mono">${esc(inv.invoice_ref)}</td><td>${esc(inv.customer_name)} ${inv.customer_exists ? '' : '(جديد)'}</td><td class="mono">${esc(inv.customer_phone)}</td><td class="mono">${esc(inv.customer_sub_code || '—')}</td><td>${inv.items.length}</td><td>${inv.items.map((x) => `${esc(x.category)} (${Math.round(x.length_cm) / 100}×${Math.round(x.width_cm) / 100})`).join(' · ')}</td></tr>`).join('')}</tbody>
+        <thead><tr><th style="width:44px;">اختيار</th><th>رقم الفاتورة</th><th>الحالة / الإجراء</th><th>العميل</th><th>الهاتف</th><th>كود المغسلة</th><th>عدد القطع</th><th>التصنيف التلقائي</th></tr></thead>
+        <tbody>${data.invoices.map((inv) => {
+          const canSelect = inv.can_select ?? inv.can_import;
+          const isChecked = canSelect && selectedRefs.has(inv.invoice_ref);
+          const dupAction = duplicateActions.get(inv.invoice_ref) || 'copy';
+          let statusHtml = `<span class="status-text status-ready">جديدة</span>`;
+          if (inv.is_duplicate) {
+            statusHtml = isChecked
+              ? `<div style="display:flex;flex-direction:column;gap:4px;">
+                  <span class="status-warn">مكررة (${esc(inv.existing_invoice_number || inv.invoice_ref)})</span>
+                  <select class="select" style="min-height:30px;padding:2px 8px;font-size:12px;min-width:170px;" data-dup-action="${esc(inv.invoice_ref)}">
+                    <option value="copy" ${dupAction === 'copy' ? 'selected' : ''}>إضافة بترميز مكرر</option>
+                    <option value="merge" ${dupAction === 'merge' ? 'selected' : ''}>دمج مع الفاتورة الموجودة</option>
+                  </select>
+                </div>`
+              : `<span class="status-warn">مكررة (${esc(inv.existing_invoice_number || inv.invoice_ref)}) — لن تُضاف</span>`;
+          } else if (inv.missing_customer) {
+            statusHtml = `<span style="color:var(--danger);font-weight:700;">بيانات العميل ناقصة</span>`;
+          }
+          return `<tr style="${inv.is_duplicate && !isChecked ? 'opacity:0.72;' : ''}">
+            <td>${canSelect
+              ? `<input type="checkbox" data-csv-pick="${esc(inv.invoice_ref)}" ${isChecked ? 'checked' : ''} />`
+              : `<input type="checkbox" disabled />`}</td>
+            <td class="mono"><strong>${esc(inv.invoice_ref)}</strong></td>
+            <td>${statusHtml}</td>
+            <td>${esc(inv.customer_name || '—')} ${!inv.is_duplicate && !inv.missing_customer && !inv.customer_exists ? '(جديد)' : ''}</td>
+            <td class="mono">${esc(inv.customer_phone || '—')}</td>
+            <td class="mono">${esc(inv.customer_sub_code || '—')}</td>
+            <td>${inv.items.length}</td>
+            <td>${inv.items.map((x) => `${esc(x.category)} (${Math.round(x.length_cm) / 100}×${Math.round(x.width_cm) / 100})`).join(' · ')}</td>
+          </tr>`;
+        }).join('')}</tbody>
       </table></div>
     `;
   }
